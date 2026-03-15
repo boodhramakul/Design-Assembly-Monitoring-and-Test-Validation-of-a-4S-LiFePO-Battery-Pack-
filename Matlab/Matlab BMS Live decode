@@ -1,0 +1,145 @@
+% bms_live_decode.m
+% ===== JBD / Jiabaida BMS LIVE DECODER (ESP32 ASCII HEX) =====
+% Uses protocol 0x03 (basic info) + 0x04 (cell voltages)
+% Current decoding: signed int16 at payload bytes 3-4, unit 0.01 A.
+% Displays discharge as POSITIVE magnitude.
+% Stop with Ctrl+C.
+
+clear s
+port = "COM3";
+baud = 115200;
+
+DEBUG_CURRENT = false;   % set true to print raw current bytes occasionally
+
+s = serialport(port, baud);
+configureTerminator(s, "LF");
+flush(s);
+
+lastInfo = [];
+disp("Live BMS decode running... Ctrl+C to stop.");
+
+while true
+    line = strtrim(readline(s));
+    line = stripToRxx(line);
+
+    if startsWith(line, "R03:")
+        bytes = hexLineToBytes(strtrim(extractAfter(line, "R03:")));
+        info = decodeR03(bytes, DEBUG_CURRENT);
+        if ~isempty(info)
+            lastInfo = info;
+        end
+
+    elseif startsWith(line, "R04:") && ~isempty(lastInfo)
+        bytes = hexLineToBytes(strtrim(extractAfter(line, "R04:")));
+        cells_mV = decodeR04(bytes);
+        if isempty(cells_mV), continue; end
+
+        cells_V = cells_mV/1000;
+        imb_mV  = max(cells_mV) - min(cells_mV);
+
+        fprintf("Pack %.2f V | I %.2f A | SOC %d%% | Temps[C]=%s | Cells[V]=%s | Imb %d mV | Prod %s\n", ...
+            lastInfo.packV, lastInfo.currentA, lastInfo.soc, ...
+            strjoin(compose("%.1f", lastInfo.tempsC), ","), ...
+            strjoin(compose("%.3f", cells_V), ","), ...
+            imb_mV, datestr(lastInfo.prodDate, "yyyy-mm-dd"));
+    end
+end
+
+% ========================= helper functions =========================
+
+function line = stripToRxx(line)
+% Remove timestamp prefix like "14:12:07.264 -> "
+    p = strfind(line, "R03:");
+    if ~isempty(p)
+        line = extractAfter(line, p(1)-1);
+        return;
+    end
+    p = strfind(line, "R04:");
+    if ~isempty(p)
+        line = extractAfter(line, p(1)-1);
+    end
+end
+
+function bytes = hexLineToBytes(hexstr)
+    parts = split(strtrim(string(hexstr)));
+    parts(parts=="") = [];
+    bytes = uint8(hex2dec(parts));
+end
+
+function out = decodeR03(frame, debugCur)
+% frame: DD 03 00 LEN PAYLOAD... CHK1 CHK2 77
+    out = [];
+
+    if numel(frame) < 10, return; end
+    if frame(1)~=hex2dec("DD") || frame(end)~=hex2dec("77"), return; end
+    if frame(2)~=hex2dec("03") || frame(3)~=0, return; end
+
+    len = frame(4);
+    if len ~= hex2dec("26")
+        % Your BMS basic-info frames are length 0x26; reject others to avoid mis-decoding.
+        return;
+    end
+
+    payload = frame(5 : 4+len);
+    u16 = @(i) uint16(payload(i))*256 + uint16(payload(i+1));
+
+    % --- Pack Voltage (10mV -> V) ---
+    out.packV = double(u16(1)) / 100;
+
+    % --- Current (signed int16, 10mA -> A) ---
+    % payload(3:4) are current bytes (per protocol order + your frames)
+    raw_u16 = u16(3);                 % unsigned 16
+    raw_i16 = typecast(uint16(raw_u16), "int16");  % reinterpret bits reliably
+    I_A = double(raw_i16) / 100;      % 0.01 A units
+
+    % JBD often uses negative for discharge. We display magnitude (always positive).
+    out.currentA = abs(I_A);
+
+    % Avoid "-0.00" / tiny noise
+    if out.currentA < 0.005
+        out.currentA = 0;
+    end
+
+    if debugCur
+        % show raw bytes and decoded once in a while
+        fprintf("[DEBUG] I bytes: %02X %02X | raw_i16=%d | I=%.2fA\n", payload(3), payload(4), raw_i16, out.currentA);
+    end
+
+    % --- Production date (payload 11-12) ---
+    dateWord = u16(11);
+    day   = bitand(dateWord, 31);
+    month = bitand(bitshift(dateWord, -5), 15);
+    year  = 2000 + bitshift(dateWord, -9);
+    out.prodDate = datetime(year, month, day);
+
+    % --- RSOC and NTC count (per protocol layout) ---
+    out.soc      = double(payload(20));   % RSOC
+    out.ntcCount = double(payload(23));   % NTC count
+
+    % --- Temperatures (start payload 24, each 2 bytes, 0.1K) ---
+    temps = zeros(1, out.ntcCount);
+    base = 24;
+    for k = 1:out.ntcCount
+        val = double(u16(base + (k-1)*2));
+        temps(k) = val/10 - 273.15;
+    end
+    out.tempsC = temps;
+end
+
+function cells_mV = decodeR04(frame)
+% frame: DD 04 00 LEN PAYLOAD... CHK1 CHK2 77
+    cells_mV = [];
+
+    if numel(frame) < 10, return; end
+    if frame(1)~=hex2dec("DD") || frame(end)~=hex2dec("77"), return; end
+    if frame(2)~=hex2dec("04") || frame(3)~=0, return; end
+
+    len = frame(4);
+    payload = frame(5 : 4+len);
+
+    nCells = len/2;
+    cells_mV = zeros(1, nCells);
+    for i = 1:nCells
+        cells_mV(i) = double(uint16(payload(2*i-1))*256 + uint16(payload(2*i))); % mV
+    end
+end
