@@ -1,0 +1,50 @@
+D = readtable("bms_step1_20260306_140542.csv");  % <-- change filename
+t = datetime(D.time);
+
+isON = string(D.phase)=="ON";
+onStartIdx = find(~isON(1:end-1) & isON(2:end)) + 1;
+
+preWin = seconds(3);
+postWin = seconds(3);
+
+R0 = nan(numel(onStartIdx),1);
+
+for k=1:numel(onStartIdx)
+    t0 = t(onStartIdx(k));
+
+    pre  = D(t>=t0-preWin & t<t0, :);
+    post = D(t>=t0 & t<t0+postWin, :);
+
+    Voff = mean(pre.packV);   Von = mean(post.packV);
+    Ioff = mean(pre.currentA); Ion = mean(post.currentA);
+
+    dV = Voff - Von;
+    dI = Ion - Ioff;
+
+    if dI > 0.05
+        R0(k) = dV/dI;
+    end
+end
+
+R0_med = median(R0,'omitnan');
+fprintf("R0 median = %.4f ohm\n", R0_med);
+OCV = mean(D.packV(string(D.phase)=="OFF"), "omitnan");
+fprintf("OCV estimate = %.3f V\n", OCV);
+I = D.currentA;
+Vmeas = D.packV;
+
+Vmodel = OCV - I*R0_med;
+err = Vmeas - Vmodel;
+
+rmse = sqrt(mean(err.^2, "omitnan"));
+maxerr = max(abs(err), [], "omitnan");
+
+fprintf("Rint validation: RMSE = %.4f V, Max|err| = %.4f V\n", rmse, maxerr);
+
+figure; plot(t, Vmeas, t, Vmodel, "LineWidth", 1.2);
+grid on; legend("V_{meas}","V_{Rint}"); xlabel("Time"); ylabel("Voltage (V)");
+title("Rint model vs measured pack voltage");
+
+figure; plot(t, err, "LineWidth", 1.2);
+grid on; xlabel("Time"); ylabel("Error (V)");
+title("Rint error: V_{meas} - V_{Rint}");
