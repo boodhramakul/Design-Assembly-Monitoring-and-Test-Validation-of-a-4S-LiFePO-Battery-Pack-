@@ -1,1 +1,80 @@
+This folder is reserved for the UART polling code used for the JBD BMS project.
+The Firmware is given below
+HardwareSerial BMS(2);
 
+// ESP32 <-> JBD/Jiabaida BMS UART request + read (0x03 + 0x04)
+// Wiring: BMS TX -> ESP32 GPIO16 (RX2), BMS RX -> ESP32 GPIO17 (TX2), GND -> GND
+
+uint8_t req03[] = {0xDD, 0xA5, 0x03, 0x00, 0xFF, 0xFD, 0x77}; // basic info/status
+uint8_t req04[] = {0xDD, 0xA5, 0x04, 0x00, 0xFF, 0xFC, 0x77}; // cell voltages
+
+void printFrameHex(const uint8_t* buf, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (buf[i] < 16) Serial.print('0');
+    Serial.print(buf[i], HEX);
+    Serial.print(' ');
+  }
+  Serial.println();
+}
+
+// Reads exactly one frame from DD ... 77 into frame[], returns length (0 if timeout)
+size_t readOneFrame(uint8_t* frame, size_t maxLen, uint32_t timeoutMs) {
+  size_t idx = 0;
+  bool started = false;
+  uint32_t t0 = millis();
+
+  while (millis() - t0 < timeoutMs) {
+    while (BMS.available()) {
+      uint8_t b = BMS.read();
+
+      if (!started) {
+        if (b == 0xDD) {
+          started = true;
+          idx = 0;
+          frame[idx++] = b;
+        }
+      } else {
+        if (idx < maxLen) frame[idx++] = b;
+
+        if (b == 0x77) {
+          return idx; // full frame
+        }
+      }
+    }
+  }
+  return 0; // timeout
+}
+
+void sendAndPrint(const uint8_t* req, size_t reqLen) {
+  // Send request
+  BMS.write(req, reqLen);
+
+  // Read response frame
+  uint8_t frame[250];
+  size_t n = readOneFrame(frame, sizeof(frame), 400); // 400ms window
+
+  if (n > 0) {
+    printFrameHex(frame, n);
+  } else {
+    Serial.println("No response frame (timeout)");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);                // to PC/MATLAB
+  BMS.begin(9600, SERIAL_8N1, 16, 17); // to BMS
+  Serial.println("Requesting 0x03 and 0x04...");
+}
+
+void loop() {
+  Serial.print("R03: ");
+  sendAndPrint(req03, sizeof(req03)); // Basic info/status
+
+  delay(200);
+
+  Serial.print("R04: ");
+  sendAndPrint(req04, sizeof(req04)); // Cell voltages
+
+  delay(1000);
+}
+add ESP32 UART polling firmware
