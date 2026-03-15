@@ -161,5 +161,4 @@ The step-load and pulse-load tests showed that:
 ## Authors
 Ghoorah Hemshini
 Boodhram Ritviksingh
-## License
-MIT
+
